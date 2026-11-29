@@ -7,9 +7,8 @@ import dramatiq
 import pytest
 from dramatiq import Worker
 
-from dramatiq_sqs import MessageTooLarge, SQSBroker
-from dramatiq_sqs.broker import SQSConsumer
-from dramatiq_sqs.exceptions import MessageDelayTooLong
+from dramatiq_sqs.broker import SQSBroker, SQSConsumer
+from dramatiq_sqs.exceptions import MessageDelayTooLong, MessageTooLarge
 from dramatiq_sqs.sqs_queue import SQSQueue, SQSQueueAttributes
 
 if TYPE_CHECKING:
@@ -119,7 +118,7 @@ def test_limits_prefetch_while_if_queue_is_full(
 
 
 def test_consumer_backs_off_when_prefetch_limit_reached(
-    broker: SQSBroker, worker: Worker, queue_name: str
+    broker: SQSBroker, queue_name: str
 ) -> None:
     # Given an actor and a consumer with prefetch=1
     @dramatiq.actor()

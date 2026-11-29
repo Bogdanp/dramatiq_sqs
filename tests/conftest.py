@@ -8,7 +8,7 @@ from dramatiq import Worker
 from dramatiq.middleware import AgeLimit, Callbacks, Pipelines, Retries, TimeLimit
 from moto.server import ThreadedMotoServer
 
-from dramatiq_sqs import SQSBroker
+from dramatiq_sqs.broker import SQSBroker
 from dramatiq_sqs.queueset import QueueSet
 from dramatiq_sqs.sqs_queue import SQSQueue, SQSQueueAttributes
 
@@ -137,3 +137,10 @@ def worker(broker: SQSBroker) -> Generator[Worker]:
     worker.start()
     yield worker
     worker.stop()
+
+
+@pytest.fixture(autouse=True)
+def _max_wait_time_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dramatiq_sqs import broker
+
+    monkeypatch.setattr(broker, "MAX_WAIT_TIME_SECONDS", 0)
