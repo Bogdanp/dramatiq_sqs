@@ -2,7 +2,6 @@ import time
 from base64 import b64decode, b64encode
 from collections import deque
 from collections.abc import Iterable
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import boto3
@@ -276,16 +275,18 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self.queue = queue
         self.dl_queue = dl_queue
 
-        self.visibility_timeout = visibility_timeout
-
         if (
-            self.visibility_timeout is not None
-            and self.visibility_timeout > MAX_VISIBILITY_TIMEOUT_SECONDS
+            visibility_timeout is not None
+            and visibility_timeout > MAX_VISIBILITY_TIMEOUT_SECONDS
         ):
             raise ValueError(
-                f"The message visibility timeout of {self.visibility_timeout} is higher than "
+                f"The message visibility timeout of {visibility_timeout} is higher than "
                 f"the maximum supported ({MAX_VISIBILITY_TIMEOUT_SECONDS})."
             )
+
+        self.visibility_timeout_s = (
+            visibility_timeout or self.queue.visibility_timeout_s
+        )
 
         self.idle_timeout_ms = idle_timeout_ms
 
@@ -352,16 +353,10 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self.prefetch_buffer = deque()
 
     def _fetch_messages(self, max_number: int = MAX_PREFETCH) -> Iterable[_SQSMessage]:
-        if self.visibility_timeout is not None:
-            receive_message = partial(
-                self.client.receive_message, VisibilityTimeout=self.visibility_timeout
-            )
-        else:
-            receive_message = self.client.receive_message
-
-        sqs_messages = receive_message(
+        sqs_messages = self.client.receive_message(
             QueueUrl=self.queue.url,
             MaxNumberOfMessages=max_number,
+            VisibilityTimeout=self.visibility_timeout_s,
             WaitTimeSeconds=MAX_WAIT_TIME_SECONDS,
         ).get("Messages", [])
 

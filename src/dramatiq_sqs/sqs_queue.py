@@ -22,6 +22,10 @@ class SQSQueue(NamedTuple):
     def max_message_size_bytes(self) -> int:
         return int(self.attributes["MaximumMessageSize"])
 
+    @property
+    def visibility_timeout_s(self) -> int:
+        return int(self.attributes["VisibilityTimeout"])
+
 
 def _get_sqs_queue_attributes(sqs: "SQSClient", url: str) -> SQSQueueAttributes:
     return sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
