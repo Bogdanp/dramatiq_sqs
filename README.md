@@ -42,8 +42,16 @@ broker = SQSBroker(
 )
 dramatiq.set_broker(broker)
 ```
+## Performance considerations
 
-## Long polling
+### Prefetch
+SQS is limited to returning a maximum of 10 messages per `ReceiveMessage` call.
+`dramatiq_sqs` is able to prefetch more than that by making multiple SQS requests -
+keep this in mind when setting your [`dramatiq_queue_prefetch`][dramatiq-env].
+
+[dramatiq-env]: https://dramatiq.io/reference.html#environment-variables
+
+### Long polling
 The consumer uses SQS long polling by default, with the maximum allowed 
 `WaitTimeSeconds` of 20. There seem to be no reasons to support values that are
 lower or zero, so this is not configurable.
@@ -54,7 +62,6 @@ config = botocore.config.Config(max_pool_connections=64)
 client = boto3.client("sqs")
 broker = SQSBroker(client)
 ```
-
 
 ## Dead-letter queues
 DLQs are enabled and used by default.

@@ -7,7 +7,7 @@ import dramatiq
 import pytest
 from dramatiq import Worker
 
-from dramatiq_sqs.broker import SQSBroker, SQSConsumer
+from dramatiq_sqs.broker import MAX_MESSAGES_PER_RECEIVE, SQSBroker, SQSConsumer
 from dramatiq_sqs.exceptions import MessageDelayTooLong, MessageTooLarge
 from dramatiq_sqs.sqs_queue import SQSQueue, SQSQueueAttributes
 
@@ -76,18 +76,18 @@ def test_failed_messages_are_sent_to_dlq(
 
 @pytest.mark.parametrize(
     "prefetch",
-    [1, 2, 4, 8],
+    [1, 2, MAX_MESSAGES_PER_RECEIVE, MAX_MESSAGES_PER_RECEIVE + 1],
 )
 def test_prefetches_on_next(broker: SQSBroker, queue_name: str, prefetch: int) -> None:
     @dramatiq.actor
     def do_work() -> None:
         pass
 
+    for _ in range(prefetch + 5):
+        do_work.send()
+
     consumer = broker.consume(queue_name, prefetch=prefetch, timeout=10)
     consumer = cast(SQSConsumer, consumer)
-
-    for _ in range(2 * prefetch):
-        do_work.send()
 
     assert next(consumer) is not None
 
