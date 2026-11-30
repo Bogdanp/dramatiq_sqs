@@ -1,3 +1,4 @@
+import binascii
 import time
 from base64 import b64decode, b64encode
 from collections import deque
@@ -39,8 +40,8 @@ MAX_VISIBILITY_TIMEOUT_SECONDS = 12 * 3600
 #: The maximum number of seconds a message can be delayed for.
 MAX_DELAY_SECONDS = 15 * 60
 
-#: The max number of messages that may be prefetched at a time.
-MAX_PREFETCH = 10
+#: The max number of messages that may be received at a time.
+MAX_MESSAGES_PER_RECEIVE = 10
 
 #: The max value for WaitTimeSeconds.
 #: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html#sqs-long-polling
@@ -155,9 +156,9 @@ class SQSBroker(Broker):
         return SQSConsumer(
             self.client,
             self.queuesets[queue_name].queue,
-            prefetch,
+            self.queuesets[queue_name].dl_queue,
+            prefetch_limit=prefetch,
             idle_timeout_ms=timeout,
-            dl_queue=self.queuesets[queue_name].dl_queue,
             visibility_timeout=self.visibility_timeout,
         )
 
@@ -264,10 +265,10 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self,
         client: "SQSClient",
         queue: SQSQueue,
-        prefetch: int,
+        dl_queue: SQSQueue | None,
+        prefetch_limit: int,
         idle_timeout_ms: int,
         *,
-        dl_queue: SQSQueue | None,
         visibility_timeout: int | None = None,
     ) -> None:
         self.logger = get_logger(__name__, type(self))
@@ -290,12 +291,7 @@ class SQSConsumer(Consumer[_SQSMessage]):
 
         self.idle_timeout_ms = idle_timeout_ms
 
-        self.prefetch_limit = prefetch
-        if self.prefetch_limit > MAX_PREFETCH:
-            raise ValueError(
-                f"Prefetch limit higher than supported: {prefetch} > {MAX_PREFETCH}"
-            )
-
+        self.prefetch_limit = prefetch_limit
         self.prefetch_total = 0
         self.prefetch_buffer: deque = deque()
         self.prefetch_backoffs = 0
@@ -352,23 +348,33 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self.requeue(self.prefetch_buffer)
         self.prefetch_buffer = deque()
 
-    def _fetch_messages(self, max_number: int = MAX_PREFETCH) -> Iterable[_SQSMessage]:
-        sqs_messages = self.client.receive_message(
-            QueueUrl=self.queue.url,
-            MaxNumberOfMessages=max_number,
-            VisibilityTimeout=self.visibility_timeout_s,
-            WaitTimeSeconds=MAX_WAIT_TIME_SECONDS,
-        ).get("Messages", [])
+    def _fetch_messages(
+        self, max_number: int = MAX_MESSAGES_PER_RECEIVE
+    ) -> Iterable[_SQSMessage]:
+        wait_time_s = MAX_WAIT_TIME_SECONDS
 
-        for sqs_message in sqs_messages:
-            try:
-                encoded_body = b64decode(sqs_message["Body"])
-                dramatiq_message = dramatiq.Message.decode(encoded_body)
-                yield _SQSMessage(sqs_message, dramatiq_message)
-            except Exception:
-                self.logger.exception(
-                    "Failed to decode message: %r", sqs_message["Body"]
-                )
+        while max_number > 0:
+            sqs_messages = self.client.receive_message(
+                QueueUrl=self.queue.url,
+                MaxNumberOfMessages=min(max_number, MAX_MESSAGES_PER_RECEIVE),
+                VisibilityTimeout=self.visibility_timeout_s,
+                WaitTimeSeconds=wait_time_s,
+            ).get("Messages", [])
+
+            for sqs_message in sqs_messages:
+                body = sqs_message["Body"]
+                try:
+                    message = dramatiq.Message.decode(b64decode(body))
+                    yield _SQSMessage(sqs_message, message)
+                except (binascii.Error, dramatiq.DecodeError):
+                    self.logger.exception("Failed to decode message: %r", body)
+
+            max_number -= len(sqs_messages)
+
+            if len(sqs_messages) < MAX_MESSAGES_PER_RECEIVE:
+                break
+
+            wait_time_s = 0
 
     def __next__(self) -> _SQSMessage | None:
         """Return a single message from the prefetch buffer. If the buffer is empty,
