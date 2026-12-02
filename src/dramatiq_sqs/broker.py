@@ -384,14 +384,16 @@ class SQSConsumer(Consumer[_SQSMessage]):
             # Dramatiq's logic is to include in-progress messages in ``prefetch_limit``,
             # so we may still have an empty buffer but enough in-progress messages -
             # in this case we stall for up ``wait_time_seconds`` to not waste CPU.
-            if self.prefetch_total >= self.prefetch_limit:
+
+            free_capacity = self.prefetch_limit - self.prefetch_total
+            if free_capacity <= 0:
                 self.prefetch_backoffs, backoff_ms = compute_backoff(
                     self.prefetch_backoffs, max_backoff=self.idle_timeout_ms
                 )
                 time.sleep(backoff_ms / 1000)
                 return None
 
-            self.prefetch_buffer = deque(self._fetch_messages(self.prefetch_limit))
+            self.prefetch_buffer = deque(self._fetch_messages(free_capacity))
             self.prefetch_total += len(self.prefetch_buffer)
             self.prefetch_backoffs = 0
 
