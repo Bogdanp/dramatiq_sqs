@@ -75,42 +75,48 @@ def test_failed_messages_are_sent_to_dlq(
 
 
 @pytest.mark.parametrize(
-    "prefetch",
-    [1, 2, MAX_MESSAGES_PER_RECEIVE, MAX_MESSAGES_PER_RECEIVE + 1],
+    ("prefetch", "already_prefetched"),
+    [
+        (1, 0),
+        (2, 1),
+        (MAX_MESSAGES_PER_RECEIVE, 0),
+        (MAX_MESSAGES_PER_RECEIVE + 1, 0),
+        (MAX_MESSAGES_PER_RECEIVE + 1, 3),
+    ],
 )
-def test_prefetches_on_next(broker: SQSBroker, queue_name: str, prefetch: int) -> None:
+def test_prefetches_on_next(
+    broker: SQSBroker, queue_name: str, prefetch: int, already_prefetched: int
+) -> None:
     @dramatiq.actor
     def do_work() -> None:
         pass
 
-    for _ in range(prefetch + 5):
+    for _ in range(2 * prefetch):
         do_work.send()
 
     consumer = broker.consume(queue_name, prefetch=prefetch, timeout=10)
     consumer = cast(SQSConsumer, consumer)
+    consumer.prefetch_total = already_prefetched
 
     assert next(consumer) is not None
-
     assert consumer.prefetch_total == prefetch
-    assert len(consumer.prefetch_buffer) == prefetch - 1
+    assert len(consumer.prefetch_buffer) == prefetch - already_prefetched - 1
 
 
-@pytest.mark.parametrize("prefetch", [1, 2, 4])
-def test_limits_prefetch_while_if_queue_is_full(
+@pytest.mark.parametrize("prefetch", [1, 2, MAX_MESSAGES_PER_RECEIVE])
+def test_does_not_prefetch_if_at_limit(
     broker: SQSBroker, queue_name: str, prefetch: int
 ) -> None:
     @dramatiq.actor
     def do_work() -> None:
         pass
 
-    consumer = broker.consume(queue_name, prefetch=prefetch, timeout=10)
-    consumer = cast(SQSConsumer, consumer)
-
     for _ in range(2 * prefetch):
         do_work.send()
 
-    for _ in range(prefetch):
-        next(consumer)
+    consumer = broker.consume(queue_name, prefetch=prefetch, timeout=10)
+    consumer = cast(SQSConsumer, consumer)
+    consumer.prefetch_total = prefetch
 
     assert next(consumer) is None
     assert consumer.prefetch_total == prefetch
