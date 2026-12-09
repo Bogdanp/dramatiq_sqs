@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import dramatiq
 import pytest
-from dramatiq import Worker
+from dramatiq import Actor, Worker
 
 from dramatiq_sqs.broker import MAX_MESSAGES_PER_RECEIVE, SQSBroker, SQSConsumer
 from dramatiq_sqs.exceptions import MessageDelayTooLong, MessageTooLarge
@@ -74,6 +74,36 @@ def test_failed_messages_are_sent_to_dlq(
     assert len(messages) == attempts
 
 
+@pytest.fixture
+def prefetch() -> int:
+    return 1
+
+
+@pytest.fixture
+def consumer_timeout_ms() -> int:
+    return 10
+
+
+@pytest.fixture
+def consumer(
+    broker: SQSBroker, queue_name: str, prefetch: int, consumer_timeout_ms: int
+) -> SQSConsumer:
+    consumer = broker.consume(
+        queue_name, prefetch=prefetch, timeout=consumer_timeout_ms
+    )
+    consumer = cast(SQSConsumer, consumer)
+    return consumer
+
+
+@pytest.fixture
+def actor(broker: SQSBroker, queue_name: str) -> Actor:
+    @dramatiq.actor(broker=broker, queue_name=queue_name)
+    def chill() -> None:
+        pass
+
+    return chill
+
+
 @pytest.mark.parametrize(
     ("prefetch", "already_prefetched"),
     [
@@ -85,17 +115,11 @@ def test_failed_messages_are_sent_to_dlq(
     ],
 )
 def test_prefetches_on_next(
-    broker: SQSBroker, queue_name: str, prefetch: int, already_prefetched: int
+    actor: Actor, consumer: SQSConsumer, prefetch: int, already_prefetched: int
 ) -> None:
-    @dramatiq.actor
-    def do_work() -> None:
-        pass
-
     for _ in range(2 * prefetch):
-        do_work.send()
+        actor.send()
 
-    consumer = broker.consume(queue_name, prefetch=prefetch, timeout=10)
-    consumer = cast(SQSConsumer, consumer)
     consumer.prefetch_total = already_prefetched
 
     assert next(consumer) is not None
@@ -105,17 +129,11 @@ def test_prefetches_on_next(
 
 @pytest.mark.parametrize("prefetch", [1, 2, MAX_MESSAGES_PER_RECEIVE])
 def test_does_not_prefetch_if_at_limit(
-    broker: SQSBroker, queue_name: str, prefetch: int
+    actor: Actor, consumer: SQSConsumer, prefetch: int
 ) -> None:
-    @dramatiq.actor
-    def do_work() -> None:
-        pass
-
     for _ in range(2 * prefetch):
-        do_work.send()
+        actor.send()
 
-    consumer = broker.consume(queue_name, prefetch=prefetch, timeout=10)
-    consumer = cast(SQSConsumer, consumer)
     consumer.prefetch_total = prefetch
 
     assert next(consumer) is None
@@ -123,19 +141,12 @@ def test_does_not_prefetch_if_at_limit(
     assert len(consumer.prefetch_buffer) == 0
 
 
+@pytest.mark.parametrize("consumer_timeout_ms", [1000])
 def test_consumer_backs_off_when_prefetch_limit_reached(
-    broker: SQSBroker, queue_name: str
+    actor: Actor, consumer: SQSConsumer, consumer_timeout_ms: int
 ) -> None:
-    # Given an actor and a consumer with prefetch=1
-    @dramatiq.actor()
-    def do_work() -> None:
-        pass
-
-    consumer_timeout_ms = 1000
-    consumer = broker.consume(queue_name, prefetch=1, timeout=consumer_timeout_ms)
-
     # When I send a message and consume it, reaching the prefetch limit
-    do_work.send()
+    actor.send()
     next(consumer)
 
     # And then continue to call __next__ while at the limit
@@ -150,14 +161,13 @@ def test_consumer_backs_off_when_prefetch_limit_reached(
     assert calls < consumer_timeout_ms / 50
 
 
-def test_close_requeues_prefetched_messages(broker: SQSBroker, queue_name: str) -> None:
+@pytest.mark.parametrize("prefetch", [5])
+def test_close_requeues_prefetched_messages(
+    broker: SQSBroker, actor: Actor, queue_name: str, prefetch: int
+) -> None:
     # Given that I have an actor and a handful of pending messages
-    @dramatiq.actor
-    def do_work() -> None:
-        pass
-
-    for _ in range(3):
-        do_work.send()
+    for _ in range(prefetch - 1):
+        actor.send()
 
     # When I start consuming with a prefetch large enough to pull them all
     # into the internal buffer at once
@@ -207,31 +217,20 @@ def test_can_enqueue_delayed_messages(
     assert delta >= 5
 
 
-def test_cant_delay_messages_for_longer_than_15_seconds(
-    broker: SQSBroker, queue_name: str
-) -> None:
+def test_cant_delay_messages_for_longer_than_15_seconds(actor: Actor) -> None:
     # Given that I have an actor
-    @dramatiq.actor
-    def do_work() -> None:
-        pass
-
     # When I attempt to send that actor a message farther than 15 minutes into the future
     # Then I should get back a MessageDelayTooLong
     with pytest.raises(MessageDelayTooLong):
-        do_work.send_with_options(delay=3600000)
+        actor.send_with_options(delay=3600000)
 
 
-def test_can_requeue_consumed_messages(broker: SQSBroker, queue_name: str) -> None:
+def test_can_requeue_consumed_messages(actor: Actor, consumer: SQSConsumer) -> None:
     # Given that I have an actor
-    @dramatiq.actor
-    def do_work() -> None:
-        pass
-
     # When I send that actor a message
-    do_work.send()
+    actor.send()
 
     # And consume the message off the queue
-    consumer = broker.consume(queue_name)
     first_message = next(consumer)
     assert first_message is not None
 
@@ -244,7 +243,7 @@ def test_can_requeue_consumed_messages(broker: SQSBroker, queue_name: str) -> No
 
 
 def test_options_set_in_before_enqueue_are_sent(
-    broker: SQSBroker, queue_name: str
+    broker: SQSBroker, actor: Actor, consumer: SQSConsumer
 ) -> None:
     # Given that I have a middleware that adds an option before enqueueing
     class StampMiddleware(dramatiq.Middleware):
@@ -256,15 +255,11 @@ def test_options_set_in_before_enqueue_are_sent(
     broker.add_middleware(StampMiddleware())
 
     # And an actor
-    @dramatiq.actor
-    def do_work() -> None:
-        pass
-
     # When I send that actor a message
-    do_work.send()
+    actor.send()
 
     # Then the consumed message should contain that option
-    message = next(broker.consume(queue_name))
+    message = next(consumer)
     assert message is not None
     assert message.options.get("stamped") is True
 
@@ -390,15 +385,11 @@ def test_enqueue_validates_message_size_against_queue(
         do_work.send(padded_arg)
 
 
-def test_flush(broker: SQSBroker, queue_name: str) -> None:
-    @dramatiq.actor()
-    def do_work() -> None:
-        pass
+def test_flush(broker: SQSBroker, actor: Actor, queue_name: str) -> None:
+    for _ in range(7):
+        actor.send()
 
-    for _ in range(42):
-        do_work.send()
-
-    assert broker.get_total_message_count(queue_name) == 42
+    assert broker.get_total_message_count(queue_name) == 7
 
     broker.flush(queue_name)
 
