@@ -3,7 +3,7 @@ import time
 from base64 import b64decode, b64encode
 from collections import deque
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import boto3
 import dramatiq
@@ -39,6 +39,8 @@ MAX_DELAY_SECONDS = 15 * 60
 
 #: The max number of messages that may be received at a time.
 MAX_MESSAGES_PER_RECEIVE = 10
+
+MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST = 10
 
 #: The max value for WaitTimeSeconds.
 #: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html#sqs-long-polling
@@ -257,6 +259,11 @@ class _SQSMessage(dramatiq.MessageProxy):
         self._sqs_message = sqs_message
 
 
+class _Lease(NamedTuple):
+    deadline: float
+    max_deadline: float
+
+
 class SQSConsumer(Consumer[_SQSMessage]):
     def __init__(
         self,
@@ -291,12 +298,12 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self.prefetch_limit = prefetch_limit
         self.prefetch_buffer: deque = deque()
         self.prefetch_backoffs = 0
-        self.receipts: set[str] = set()
+        self.leases: dict[str, _Lease] = {}
 
     def ack(self, message: "_SQSMessage") -> None:
         receipt = message._sqs_message["ReceiptHandle"]
         self.client.delete_message(QueueUrl=self.queue.url, ReceiptHandle=receipt)
-        self.receipts.discard(receipt)
+        self.leases.pop(receipt, None)
 
     def nack(self, message: _SQSMessage) -> None:
         if self.dl_queue is not None:
@@ -306,17 +313,16 @@ class SQSConsumer(Consumer[_SQSMessage]):
 
         self.ack(message)
 
-    def requeue(self, messages: Iterable[_SQSMessage]) -> None:
-        """Terminate the VisibilityTimeout to make the messages immediately visible
-        again.
-        """
-        receipts = {m._sqs_message["ReceiptHandle"] for m in messages}
-
-        for batch in utils.batched(receipts, 10):
+    def _change_visibility(self, receipts: Iterable[str], timeout_s: int) -> None:
+        for batch in utils.batched(receipts, MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST):
             response = self.client.change_message_visibility_batch(
                 QueueUrl=self.queue.url,
                 Entries=[
-                    {"Id": str(i), "ReceiptHandle": receipt, "VisibilityTimeout": 0}
+                    {
+                        "Id": str(i),
+                        "ReceiptHandle": receipt,
+                        "VisibilityTimeout": timeout_s,
+                    }
                     for i, receipt in enumerate(batch)
                 ],
             )
@@ -331,7 +337,15 @@ class SQSConsumer(Consumer[_SQSMessage]):
                     fail.get("Message", ""),
                 )
 
-        self.receipts -= receipts
+    def requeue(self, messages: Iterable[_SQSMessage]) -> None:
+        """Terminate the VisibilityTimeout to make the messages immediately visible
+        again.
+        """
+        receipts = {m._sqs_message["ReceiptHandle"] for m in messages}
+        for receipt in receipts:
+            self.leases.pop(receipt)
+
+        self._change_visibility(receipts, 0)
 
     def close(self) -> None:
         # Drain the prefetch buffer: messages fetched from SQS but never
@@ -344,26 +358,36 @@ class SQSConsumer(Consumer[_SQSMessage]):
 
     def _fetch_messages(
         self, max_number: int = MAX_MESSAGES_PER_RECEIVE
-    ) -> Iterable[_SQSMessage]:
+    ) -> deque[_SQSMessage]:
+        messages = deque()
         wait_time_s = MAX_WAIT_TIME_SECONDS
+        timeout_s = self.visibility_timeout_s
 
         while max_number > 0:
             sqs_messages = self.client.receive_message(
                 QueueUrl=self.queue.url,
                 MaxNumberOfMessages=min(max_number, MAX_MESSAGES_PER_RECEIVE),
-                VisibilityTimeout=self.visibility_timeout_s,
+                VisibilityTimeout=timeout_s,
                 WaitTimeSeconds=wait_time_s,
             ).get("Messages", [])
 
-            self.receipts |= {m["ReceiptHandle"] for m in sqs_messages}
+            receive_time = time.monotonic() - 0.25
+            lease = _Lease(
+                deadline=receive_time + timeout_s,
+                max_deadline=receive_time + MAX_VISIBILITY_TIMEOUT_SECONDS,
+            )
 
             for sqs_message in sqs_messages:
-                body = sqs_message["Body"]
+                body, receipt = sqs_message["Body"], sqs_message["ReceiptHandle"]
+
                 try:
                     message = dramatiq.Message.decode(b64decode(body))
-                    yield _SQSMessage(sqs_message, message)
                 except (binascii.Error, dramatiq.DecodeError):
                     self.logger.exception("Failed to decode message: %r", body)
+                    continue
+
+                self.leases[receipt] = lease
+                messages.append(_SQSMessage(sqs_message, message))
 
             max_number -= len(sqs_messages)
 
@@ -372,9 +396,11 @@ class SQSConsumer(Consumer[_SQSMessage]):
 
             wait_time_s = 0
 
+        return messages
+
     @property
     def prefetch_total(self) -> int:
-        return len(self.receipts)
+        return len(self.leases)
 
     def __next__(self) -> _SQSMessage | None:
         """Return a single message from the prefetch buffer. If the buffer is empty,
@@ -393,7 +419,7 @@ class SQSConsumer(Consumer[_SQSMessage]):
                 time.sleep(backoff_ms / 1000)
                 return None
 
-            self.prefetch_buffer = deque(self._fetch_messages(free_capacity))
+            self.prefetch_buffer = self._fetch_messages(free_capacity)
             self.prefetch_backoffs = 0
 
         try:
