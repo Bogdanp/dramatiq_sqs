@@ -1,14 +1,14 @@
 from collections.abc import Generator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import boto3
 import dramatiq
 import pytest
-from dramatiq import Worker
+from dramatiq import Actor, Worker
 from dramatiq.middleware import AgeLimit, Callbacks, Pipelines, Retries, TimeLimit
 from moto.server import ThreadedMotoServer
 
-from dramatiq_sqs.broker import SQSBroker
+from dramatiq_sqs.broker import SQSBroker, SQSConsumer
 from dramatiq_sqs.queueset import QueueSet
 from dramatiq_sqs.sqs_queue import SQSQueue, SQSQueueAttributes
 
@@ -69,6 +69,11 @@ def dl_queue_attributes() -> SQSQueueAttributes | None:
 
 
 @pytest.fixture
+def max_retries() -> int:
+    return 3
+
+
+@pytest.fixture
 def broker(
     client: "SQSClient",
     namespace: str,
@@ -76,6 +81,7 @@ def broker(
     queue_attributes: SQSQueueAttributes,
     dl_queue_attributes: SQSQueueAttributes,
     tags: dict[str, str],
+    max_retries: int,
 ) -> Generator[SQSBroker]:
     broker = SQSBroker(
         client,
@@ -85,7 +91,7 @@ def broker(
             TimeLimit(),
             Callbacks(),
             Pipelines(),
-            Retries(min_backoff=1, max_backoff=10, max_retries=10),
+            Retries(min_backoff=1, max_backoff=10, max_retries=max_retries),
         ],
         dl_queues_enabled=dl_queues_enabled,
         queue_attributes=queue_attributes,
@@ -102,11 +108,6 @@ def broker(
 
         if queueset.dl_queue is not None:
             broker.client.delete_queue(QueueUrl=queueset.dl_queue.url)
-
-
-@pytest.fixture
-def sqs(broker: SQSBroker) -> "SQSClient":
-    return broker.client
 
 
 @pytest.fixture
@@ -131,16 +132,54 @@ def dl_queue(queueset: QueueSet[SQSQueue]) -> SQSQueue:
     return queueset.dl_queue
 
 
+@pytest.fixture(autouse=True)
+def _max_wait_time_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dramatiq_sqs import broker
+
+    monkeypatch.setattr(broker, "MAX_WAIT_TIME_SECONDS", 0)
+
+
+@pytest.fixture
+def prefetch() -> int:
+    return 1
+
+
+@pytest.fixture
+def consumer_timeout_ms() -> int:
+    return 10
+
+
+@pytest.fixture
+def consumer(
+    broker: SQSBroker, queue_name: str, prefetch: int, consumer_timeout_ms: int
+) -> SQSConsumer:
+    consumer = broker.consume(
+        queue_name, prefetch=prefetch, timeout=consumer_timeout_ms
+    )
+    consumer = cast(SQSConsumer, consumer)
+    return consumer
+
+
+@pytest.fixture
+def actor_exception() -> Exception | None:
+    return None
+
+
+@pytest.fixture
+def actor(
+    broker: SQSBroker, queue_name: str, actor_exception: Exception | None
+) -> Actor:
+    @dramatiq.actor(broker=broker, queue_name=queue_name)
+    def act() -> None:
+        if actor_exception is not None:
+            raise actor_exception
+
+    return act
+
+
 @pytest.fixture
 def worker(broker: SQSBroker) -> Generator[Worker]:
     worker = dramatiq.Worker(broker, worker_timeout=10, worker_threads=2)
     worker.start()
     yield worker
     worker.stop()
-
-
-@pytest.fixture(autouse=True)
-def _max_wait_time_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dramatiq_sqs import broker
-
-    monkeypatch.setattr(broker, "MAX_WAIT_TIME_SECONDS", 0)
