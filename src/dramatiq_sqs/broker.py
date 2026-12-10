@@ -25,7 +25,6 @@ from dramatiq_sqs.sqs_queue import (
 
 if TYPE_CHECKING:
     from mypy_boto3_sqs import SQSClient
-    from mypy_boto3_sqs.type_defs import MessageTypeDef
 
 # SQS quotas:
 # https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html
@@ -252,11 +251,16 @@ class SQSBroker(Broker):
 
 class _SQSMessage(dramatiq.MessageProxy):
     def __init__(
-        self, sqs_message: "MessageTypeDef", message: dramatiq.Message
+        self,
+        message: dramatiq.Message,
+        *,
+        receipt_handle: str,
+        raw_body: str | None = None,
     ) -> None:
         super().__init__(message)
 
-        self._sqs_message = sqs_message
+        self.receipt_handle = receipt_handle
+        self.raw_body = raw_body
 
 
 class _Lease(NamedTuple):
@@ -301,14 +305,15 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self.leases: dict[str, _Lease] = {}
 
     def ack(self, message: "_SQSMessage") -> None:
-        receipt = message._sqs_message["ReceiptHandle"]
-        self.client.delete_message(QueueUrl=self.queue.url, ReceiptHandle=receipt)
-        self.leases.pop(receipt, None)
+        self.client.delete_message(
+            QueueUrl=self.queue.url, ReceiptHandle=message.receipt_handle
+        )
+        self.leases.pop(message.receipt_handle, None)
 
     def nack(self, message: _SQSMessage) -> None:
-        if self.dl_queue is not None:
+        if self.dl_queue is not None and message.raw_body is not None:
             self.client.send_message(
-                QueueUrl=self.dl_queue.url, MessageBody=message._sqs_message["Body"]
+                QueueUrl=self.dl_queue.url, MessageBody=message.raw_body
             )
 
         self.ack(message)
@@ -341,9 +346,10 @@ class SQSConsumer(Consumer[_SQSMessage]):
         """Terminate the VisibilityTimeout to make the messages immediately visible
         again.
         """
-        receipts = {m._sqs_message["ReceiptHandle"] for m in messages}
-        for receipt in receipts:
-            self.leases.pop(receipt)
+        receipts = set()
+        for message in messages:
+            self.leases.pop(message.receipt_handle, None)
+            receipts.add(message.receipt_handle)
 
         self._change_visibility(receipts, 0)
 
@@ -378,16 +384,24 @@ class SQSConsumer(Consumer[_SQSMessage]):
             )
 
             for sqs_message in sqs_messages:
-                body, receipt = sqs_message["Body"], sqs_message["ReceiptHandle"]
+                raw_body = sqs_message["Body"]
+                receipt_handle = sqs_message["ReceiptHandle"]
 
                 try:
-                    message = dramatiq.Message.decode(b64decode(body))
+                    message = dramatiq.Message.decode(b64decode(raw_body))
                 except (binascii.Error, dramatiq.DecodeError):
-                    self.logger.exception("Failed to decode message: %r", body)
+                    self.logger.exception("Failed to decode message: %r", raw_body)
                     continue
 
-                self.leases[receipt] = lease
-                messages.append(_SQSMessage(sqs_message, message))
+                self.leases[receipt_handle] = lease
+                message_proxy = _SQSMessage(
+                    message,
+                    receipt_handle=receipt_handle,
+                    # Memory optimization - only keep the raw body for the purpose
+                    # of sending it to the DLQ, iff it is enabled.
+                    raw_body=raw_body if self.dl_queue is not None else None,
+                )
+                messages.append(message_proxy)
 
             max_number -= len(sqs_messages)
 
