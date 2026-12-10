@@ -25,10 +25,7 @@ from dramatiq_sqs.sqs_queue import (
 
 if TYPE_CHECKING:
     from mypy_boto3_sqs import SQSClient
-    from mypy_boto3_sqs.type_defs import (
-        ChangeMessageVisibilityBatchRequestEntryTypeDef,
-        MessageTypeDef,
-    )
+    from mypy_boto3_sqs.type_defs import MessageTypeDef
 
 # SQS quotas:
 # https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html
@@ -292,22 +289,19 @@ class SQSConsumer(Consumer[_SQSMessage]):
         self.idle_timeout_ms = idle_timeout_ms
 
         self.prefetch_limit = prefetch_limit
-        self.prefetch_total = 0
         self.prefetch_buffer: deque = deque()
         self.prefetch_backoffs = 0
+        self.receipts: set[str] = set()
 
-    def ack(self, message: _SQSMessage) -> None:
-        self.client.delete_message(
-            QueueUrl=self.queue.url,
-            ReceiptHandle=message._sqs_message["ReceiptHandle"],
-        )
-        self.prefetch_total -= 1
+    def ack(self, message: "_SQSMessage") -> None:
+        receipt = message._sqs_message["ReceiptHandle"]
+        self.client.delete_message(QueueUrl=self.queue.url, ReceiptHandle=receipt)
+        self.receipts.discard(receipt)
 
     def nack(self, message: _SQSMessage) -> None:
         if self.dl_queue is not None:
             self.client.send_message(
-                QueueUrl=self.dl_queue.url,
-                MessageBody=message._sqs_message["Body"],
+                QueueUrl=self.dl_queue.url, MessageBody=message._sqs_message["Body"]
             )
 
         self.ack(message)
@@ -316,28 +310,28 @@ class SQSConsumer(Consumer[_SQSMessage]):
         """Terminate the VisibilityTimeout to make the messages immediately visible
         again.
         """
-        for batch in utils.batched(messages, 10):
-            entries: list[ChangeMessageVisibilityBatchRequestEntryTypeDef] = [
-                {
-                    "Id": str(i),
-                    "ReceiptHandle": message._sqs_message["ReceiptHandle"],
-                    "VisibilityTimeout": 0,
-                }
-                for i, message in enumerate(batch)
-            ]
+        receipts = {m._sqs_message["ReceiptHandle"] for m in messages}
+
+        for batch in utils.batched(receipts, 10):
             response = self.client.change_message_visibility_batch(
-                QueueUrl=self.queue.url, Entries=entries
+                QueueUrl=self.queue.url,
+                Entries=[
+                    {"Id": str(i), "ReceiptHandle": receipt, "VisibilityTimeout": 0}
+                    for i, receipt in enumerate(batch)
+                ],
             )
             # The above is best-effort - while the API may report failures to change the
             # timeout for some messages, the possible reasons all boil down to us having
             # lost control over a message, which a) shouldn't happen unless there is
             # a bug elsewhere, and b) we can do nothing about anyway.
             for fail in response.get("Failed", []):
-                self.logger.exception(
-                    "Failed to change message visibility: %s", fail.get("Message", "")
+                self.logger.error(
+                    "Failed to change message visibility: %s: %s",
+                    fail.get("Code", ""),
+                    fail.get("Message", ""),
                 )
 
-            self.prefetch_total -= len(entries)
+        self.receipts -= receipts
 
     def close(self) -> None:
         # Drain the prefetch buffer: messages fetched from SQS but never
@@ -361,6 +355,8 @@ class SQSConsumer(Consumer[_SQSMessage]):
                 WaitTimeSeconds=wait_time_s,
             ).get("Messages", [])
 
+            self.receipts |= {m["ReceiptHandle"] for m in sqs_messages}
+
             for sqs_message in sqs_messages:
                 body = sqs_message["Body"]
                 try:
@@ -375,6 +371,10 @@ class SQSConsumer(Consumer[_SQSMessage]):
                 break
 
             wait_time_s = 0
+
+    @property
+    def prefetch_total(self) -> int:
+        return len(self.receipts)
 
     def __next__(self) -> _SQSMessage | None:
         """Return a single message from the prefetch buffer. If the buffer is empty,
@@ -394,7 +394,6 @@ class SQSConsumer(Consumer[_SQSMessage]):
                 return None
 
             self.prefetch_buffer = deque(self._fetch_messages(free_capacity))
-            self.prefetch_total += len(self.prefetch_buffer)
             self.prefetch_backoffs = 0
 
         try:
