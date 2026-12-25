@@ -44,6 +44,11 @@ def client(sqs_endpoint_url: str) -> "SQSClient":
 
 
 @pytest.fixture
+def visibility_timeout_s() -> int:
+    return 2
+
+
+@pytest.fixture
 def namespace() -> str:
     return "pytest"
 
@@ -77,6 +82,7 @@ def max_retries() -> int:
 def broker(
     client: "SQSClient",
     namespace: str,
+    visibility_timeout_s: int,
     dl_queues_enabled: bool,
     queue_attributes: SQSQueueAttributes,
     dl_queue_attributes: SQSQueueAttributes,
@@ -93,6 +99,7 @@ def broker(
             Pipelines(),
             Retries(min_backoff=1, max_backoff=10, max_retries=max_retries),
         ],
+        visibility_timeout_s=visibility_timeout_s,
         dl_queues_enabled=dl_queues_enabled,
         queue_attributes=queue_attributes,
         dl_queue_attributes=dl_queue_attributes,
@@ -151,13 +158,18 @@ def consumer_timeout_ms() -> int:
 
 @pytest.fixture
 def consumer(
-    broker: SQSBroker, queue_name: str, prefetch: int, consumer_timeout_ms: int
-) -> SQSConsumer:
+    broker: SQSBroker,
+    queue: SQSQueue,
+    queue_name: str,
+    prefetch: int,
+    consumer_timeout_ms: int,
+) -> Generator[SQSConsumer]:
     consumer = broker.consume(
         queue_name, prefetch=prefetch, timeout=consumer_timeout_ms
     )
     consumer = cast(SQSConsumer, consumer)
-    return consumer
+    yield consumer
+    consumer.close()
 
 
 @pytest.fixture

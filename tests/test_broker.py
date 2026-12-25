@@ -9,6 +9,7 @@ from dramatiq import Actor, Worker
 
 from dramatiq_sqs.broker import (
     MAX_DELAY_SECONDS,
+    MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST,
     MAX_MESSAGES_PER_RECEIVE,
     SQSBroker,
     SQSConsumer,
@@ -209,6 +210,77 @@ def test_can_requeue_consumed_messages(actor: Actor, consumer: SQSConsumer) -> N
     # Then I should be able to consume the message again immediately
     second_message = next(consumer)
     assert first_message == second_message
+
+
+def test_lease_tracked_and_untracked(actor: Actor, consumer: SQSConsumer) -> None:
+    # When send a message
+    actor.send()
+
+    # And then consume it
+    message = next(consumer)
+
+    # Then the receipt handle is tracked as a lease
+    assert message is not None
+    assert message.receipt_handle in consumer.leases
+
+    # When I ack or nack the message
+    consumer.ack(message)
+
+    # Then its lease is removed
+    assert message.receipt_handle not in consumer.leases
+
+
+def test_heartbeat_start_stop(consumer: SQSConsumer) -> None:
+    # Give an initialized consumer
+    # Then the heartbeat thread is not running yet
+    assert not consumer._heartbeat.is_alive()
+
+    # When I advance the consumer
+    next(consumer)
+
+    # Then the heartbeat thread is running
+    assert consumer._heartbeat.is_alive()
+
+    # When I close the consumer
+    consumer.close()
+
+    # Then the heartbeat thread stops
+    assert not consumer._heartbeat.is_alive()
+
+
+@pytest.mark.parametrize("prefetch", [1, MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST + 2])
+def test_heartbeat_extends_visibility_timeout(
+    prefetch: int,
+    actor: Actor,
+    consumer: SQSConsumer,
+    visibility_timeout_s: int,
+    queue: SQSQueue,
+    client: "SQSClient",
+) -> None:
+    # When I send a number of messages
+    for _ in range(prefetch):
+        actor.send()
+
+    # And consume all of them
+    messages = []
+    for _ in range(prefetch):
+        message = next(consumer)
+        assert message is not None
+        messages.append(message)
+
+    # And hold them for longer than the initial visibility timeout
+    time.sleep(visibility_timeout_s + 1)
+
+    # Then none of them are invisible on the queue in the meantime
+    sqs_messages = client.receive_message(
+        QueueUrl=queue.url, MaxNumberOfMessages=1, WaitTimeSeconds=0
+    ).get("Messages", [])
+    assert sqs_messages == []
+
+    # And all the consumed messages can still be acked
+    for message in messages:
+        consumer.ack(message)
+        assert message.receipt_handle not in consumer.leases
 
 
 def test_options_set_in_before_enqueue_are_sent(
