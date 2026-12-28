@@ -51,6 +51,15 @@ keep this in mind when setting your [`dramatiq_queue_prefetch`][dramatiq-env].
 
 [dramatiq-env]: https://dramatiq.io/reference.html#environment-variables
 
+### Message heartbeats
+There are two approaches to making sure a message is held by a consumer and kept
+invisible to others: either we make an educated guess about the total `VisibilityTimeout`
+required, or we start small and extend the invisibility period as needed.
+`dramatiq_sqs` follows the latter. The invisibility of each message is periodically
+extended by its initial `VisibilityTimeout` either until it is processed and
+released by dramatiq or until the platform's hard limit (12 hours) is reached.
+The `VisibilityTimeout` is either configured on the broker explicitly or read from the queue's attributes. 
+
 ### Long polling
 The consumer uses SQS long polling by default, with the maximum allowed 
 `WaitTimeSeconds` of 20. There seem to be no reasons to support values that are

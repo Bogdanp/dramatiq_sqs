@@ -1,9 +1,11 @@
 import binascii
+import logging
+import threading
 import time
 from base64 import b64decode, b64encode
 from collections import deque
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import boto3
 import dramatiq
@@ -25,10 +27,6 @@ from dramatiq_sqs.sqs_queue import (
 
 if TYPE_CHECKING:
     from mypy_boto3_sqs import SQSClient
-    from mypy_boto3_sqs.type_defs import (
-        ChangeMessageVisibilityBatchRequestEntryTypeDef,
-        MessageTypeDef,
-    )
 
 # SQS quotas:
 # https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html
@@ -42,6 +40,8 @@ MAX_DELAY_SECONDS = 15 * 60
 
 #: The max number of messages that may be received at a time.
 MAX_MESSAGES_PER_RECEIVE = 10
+
+MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST = 10
 
 #: The max value for WaitTimeSeconds.
 #: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html#sqs-long-polling
@@ -98,9 +98,10 @@ class SQSBroker(Broker):
         created with default boto3 configuration.
       namespace: The prefix to use when creating queues.
       middleware: The set of middleware that apply to this broker.
-      visibility_timeout: VisibilityTimeout to use when fetching messages. Note that
-        this does affect the global queue timeout, see `queue_attributes` if that is
-        desired.
+      visibility_timeout_s: Initial VisibilityTimeout to use when fetching messages. The
+        total visibility window will be periodically extended by this value while the
+        message is in flight. Defaults to the queue's default. Note that this does not set
+        the queue default, see `queue_attributes` if that is desired.
       dl_queues_enabled: Whether to designate matching dead letter queues for
         unrecoverably failed messages. Defaults to True.
       manage_queues: If True, SQS queues will be created as needed and their attributes
@@ -123,7 +124,7 @@ class SQSBroker(Broker):
         *,
         namespace: str | None = None,
         middleware: list[dramatiq.Middleware] | None = None,
-        visibility_timeout: int | None = MAX_VISIBILITY_TIMEOUT_SECONDS,
+        visibility_timeout_s: int | None = None,
         dl_queues_enabled: bool = True,
         manage_queues: bool = True,
         queue_attributes: SQSQueueAttributes | None = None,
@@ -142,7 +143,17 @@ class SQSBroker(Broker):
                 tags=tags,
             )
         )
-        self.visibility_timeout = visibility_timeout
+
+        if (
+            visibility_timeout_s is not None
+            and not 1 <= visibility_timeout_s <= MAX_VISIBILITY_TIMEOUT_SECONDS
+        ):
+            raise ValueError(
+                f"The visibility timeout of {visibility_timeout_s} is outside "
+                f"of the valid range [1, {MAX_VISIBILITY_TIMEOUT_SECONDS}]."
+            )
+
+        self.visibility_timeout_s = visibility_timeout_s
 
         super().__init__(middleware=middleware)
 
@@ -159,7 +170,7 @@ class SQSBroker(Broker):
             self.queuesets[queue_name].dl_queue,
             prefetch_limit=prefetch,
             idle_timeout_ms=timeout,
-            visibility_timeout=self.visibility_timeout,
+            visibility_timeout_s=self.visibility_timeout_s,
         )
 
     def declare_queue(self, queue_name: str) -> None:
@@ -234,7 +245,7 @@ class SQSBroker(Broker):
         # returning too early, wait for the count to stabilize after a scientifically
         # chosen number of checks.
         counts = deque([float("inf")], maxlen=3)
-        deadline = time.monotonic() + timeout if timeout else float("inf")
+        deadline = time.monotonic() + timeout if timeout is not None else float("inf")
 
         while time.monotonic() < deadline:
             counts.append(self.get_total_message_count(queue_name))
@@ -253,11 +264,21 @@ class SQSBroker(Broker):
 
 class _SQSMessage(dramatiq.MessageProxy):
     def __init__(
-        self, sqs_message: "MessageTypeDef", message: dramatiq.Message
+        self,
+        message: dramatiq.Message,
+        *,
+        receipt_handle: str,
+        raw_body: str | None = None,
     ) -> None:
         super().__init__(message)
 
-        self._sqs_message = sqs_message
+        self.receipt_handle = receipt_handle
+        self.raw_body = raw_body
+
+
+class _Lease(NamedTuple):
+    deadline: float
+    max_deadline: float
 
 
 class SQSConsumer(Consumer[_SQSMessage]):
@@ -269,77 +290,102 @@ class SQSConsumer(Consumer[_SQSMessage]):
         prefetch_limit: int,
         idle_timeout_ms: int,
         *,
-        visibility_timeout: int | None = None,
+        visibility_timeout_s: int | None = None,
     ) -> None:
-        self.logger = get_logger(__name__, type(self))
+        self.logger: logging.Logger = get_logger(__name__, type(self))
         self.client = client
         self.queue = queue
         self.dl_queue = dl_queue
 
-        if (
-            visibility_timeout is not None
-            and visibility_timeout > MAX_VISIBILITY_TIMEOUT_SECONDS
-        ):
-            raise ValueError(
-                f"The message visibility timeout of {visibility_timeout} is higher than "
-                f"the maximum supported ({MAX_VISIBILITY_TIMEOUT_SECONDS})."
-            )
-
         self.visibility_timeout_s = (
-            visibility_timeout or self.queue.visibility_timeout_s
+            visibility_timeout_s or self.queue.visibility_timeout_s
         )
 
         self.idle_timeout_ms = idle_timeout_ms
 
         self.prefetch_limit = prefetch_limit
-        self.prefetch_total = 0
         self.prefetch_buffer: deque = deque()
         self.prefetch_backoffs = 0
+        self.leases: dict[str, _Lease] = {}
+        self._leases_lock = threading.Lock()
 
-    def ack(self, message: _SQSMessage) -> None:
-        self.client.delete_message(
-            QueueUrl=self.queue.url,
-            ReceiptHandle=message._sqs_message["ReceiptHandle"],
+        self._heartbeat = threading.Thread(
+            target=self._run_heartbeat,
+            name=f"SQSHeartbeat[{self.queue.name}]",
+            args=[self.visibility_timeout_s / 2],
+            daemon=True,
         )
-        self.prefetch_total -= 1
+        self._heartbeat_started = False
+        self._heartbeat_stopped = threading.Event()
+
+    def ack(self, message: "_SQSMessage") -> None:
+        with self._leases_lock:
+            self.leases.pop(message.receipt_handle, None)
+
+        self.client.delete_message(
+            QueueUrl=self.queue.url, ReceiptHandle=message.receipt_handle
+        )
 
     def nack(self, message: _SQSMessage) -> None:
-        if self.dl_queue is not None:
+        if self.dl_queue is not None and message.raw_body is not None:
             self.client.send_message(
-                QueueUrl=self.dl_queue.url,
-                MessageBody=message._sqs_message["Body"],
+                QueueUrl=self.dl_queue.url, MessageBody=message.raw_body
             )
 
         self.ack(message)
+
+    def _change_visibility_batch(
+        self, requests: Sequence[tuple[str, int]]
+    ) -> tuple[list[str], list[str]]:
+        response = self.client.change_message_visibility_batch(
+            QueueUrl=self.queue.url,
+            Entries=[
+                {
+                    "Id": str(i),
+                    "ReceiptHandle": receipt,
+                    "VisibilityTimeout": timeout_s,
+                }
+                for i, (receipt, timeout_s) in enumerate(requests)
+            ],
+        )
+        successful = [requests[int(s["Id"])][0] for s in response.get("Successful", [])]
+
+        failed = []
+        for fail in response.get("Failed", []):
+            code, message = fail.get("Code"), fail.get("Message")
+
+            if code in {"MessageNotInflight", "ReceiptHandleIsInvalid"}:
+                level = logging.WARNING
+            else:
+                level = logging.ERROR
+
+            self.logger.log(
+                level, "Failed to change message visibility: %s: %s", code, message
+            )
+            failed.append(requests[int(fail["Id"])][0])
+
+        return successful, failed
 
     def requeue(self, messages: Iterable[_SQSMessage]) -> None:
         """Terminate the VisibilityTimeout to make the messages immediately visible
         again.
         """
-        for batch in utils.batched(messages, 10):
-            entries: list[ChangeMessageVisibilityBatchRequestEntryTypeDef] = [
-                {
-                    "Id": str(i),
-                    "ReceiptHandle": message._sqs_message["ReceiptHandle"],
-                    "VisibilityTimeout": 0,
-                }
-                for i, message in enumerate(batch)
-            ]
-            response = self.client.change_message_visibility_batch(
-                QueueUrl=self.queue.url, Entries=entries
-            )
-            # The above is best-effort - while the API may report failures to change the
-            # timeout for some messages, the possible reasons all boil down to us having
-            # lost control over a message, which a) shouldn't happen unless there is
-            # a bug elsewhere, and b) we can do nothing about anyway.
-            for fail in response.get("Failed", []):
-                self.logger.exception(
-                    "Failed to change message visibility: %s", fail.get("Message", "")
-                )
+        requests = set()
 
-            self.prefetch_total -= len(entries)
+        with self._leases_lock:
+            for message in messages:
+                self.leases.pop(message.receipt_handle, None)
+                requests.add((message.receipt_handle, 0))
+
+        for batch in utils.batched(requests, MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST):
+            self._change_visibility_batch(batch)
 
     def close(self) -> None:
+        # Stop the heartbeat thread
+        self._heartbeat_stopped.set()
+        if self._heartbeat.is_alive():
+            self._heartbeat.join()
+
         # Drain the prefetch buffer: messages fetched from SQS but never
         # returned via ``__next__`` are invisible until ``VisibilityTimeout``
         # expires. ``Worker.stop`` drains ``work_queue`` and ``delay_queue``
@@ -350,24 +396,46 @@ class SQSConsumer(Consumer[_SQSMessage]):
 
     def _fetch_messages(
         self, max_number: int = MAX_MESSAGES_PER_RECEIVE
-    ) -> Iterable[_SQSMessage]:
+    ) -> deque[_SQSMessage]:
+        messages = deque()
         wait_time_s = MAX_WAIT_TIME_SECONDS
+        timeout_s = self.visibility_timeout_s
 
         while max_number > 0:
             sqs_messages = self.client.receive_message(
                 QueueUrl=self.queue.url,
                 MaxNumberOfMessages=min(max_number, MAX_MESSAGES_PER_RECEIVE),
-                VisibilityTimeout=self.visibility_timeout_s,
+                VisibilityTimeout=timeout_s,
                 WaitTimeSeconds=wait_time_s,
             ).get("Messages", [])
 
+            receive_time = time.monotonic() - 0.25
+            lease = _Lease(
+                deadline=receive_time + timeout_s,
+                max_deadline=receive_time + MAX_VISIBILITY_TIMEOUT_SECONDS,
+            )
+
             for sqs_message in sqs_messages:
-                body = sqs_message["Body"]
+                raw_body = sqs_message["Body"]
+                receipt_handle = sqs_message["ReceiptHandle"]
+
                 try:
-                    message = dramatiq.Message.decode(b64decode(body))
-                    yield _SQSMessage(sqs_message, message)
+                    message = dramatiq.Message.decode(b64decode(raw_body))
                 except (binascii.Error, dramatiq.DecodeError):
-                    self.logger.exception("Failed to decode message: %r", body)
+                    self.logger.exception("Failed to decode message: %r", raw_body)
+                    continue
+
+                with self._leases_lock:
+                    self.leases[receipt_handle] = lease
+
+                message_proxy = _SQSMessage(
+                    message,
+                    receipt_handle=receipt_handle,
+                    # Memory optimization - only keep the raw body for the purpose
+                    # of sending it to the DLQ, iff it is enabled.
+                    raw_body=raw_body if self.dl_queue is not None else None,
+                )
+                messages.append(message_proxy)
 
             max_number -= len(sqs_messages)
 
@@ -376,14 +444,93 @@ class SQSConsumer(Consumer[_SQSMessage]):
 
             wait_time_s = 0
 
+        return messages
+
+    def _extend_leases(self, interval_s: float) -> None:
+        while True:
+            now = time.monotonic()
+            requests = []
+
+            with self._leases_lock:
+                for receipt_handle, lease in self.leases.items():
+                    if lease.deadline > now + interval_s * 1.1:
+                        # The deadline is far enough in the future that extending it can
+                        # be left to a subsequent iteration.
+                        continue
+
+                    if lease.deadline > lease.max_deadline - 1.0:
+                        # The deadline is so close to the max that extending it would
+                        # not make sense.
+                        continue
+
+                    max_timeout_s = int(lease.max_deadline - now)
+                    if max_timeout_s < 1:
+                        # The max deadline is so close (or is in the past) that it would
+                        # result in an invalid extension by zero or negative seconds.
+                        continue
+
+                    visibility_timeout_s = min(self.visibility_timeout_s, max_timeout_s)
+                    requests.append((receipt_handle, visibility_timeout_s))
+
+                    if len(requests) == MAX_ENTRIES_PER_CHANGE_VISIBILITY_REQUEST:
+                        break
+
+            if not requests:
+                break
+
+            extend_time = time.monotonic()
+            _successful, failed = self._change_visibility_batch(requests)
+
+            with self._leases_lock:
+                for receipt_handle, timeout_s in requests:
+                    if receipt_handle not in self.leases:
+                        # - We may have failed to heartbeat a message because it
+                        # had been acked/nacked/requeued shortly before the call.
+                        # - If the heartbeat succeeded, ack/nack/requeue may still have
+                        # invalidated the receipt shortly after.
+                        continue
+
+                    if receipt_handle in failed:
+                        # Unexpected failure (due to network stalling, clock skew etc.)
+                        # may still have happened without receipt invalidation. We can't
+                        # do anything about this so just throw it away.
+                        self.leases.pop(receipt_handle)
+                        continue
+
+                    # pop + reinsert is intentional to keep the leases ordered by their
+                    # extension priority - "oldest" first, though not strictly.
+                    lease = self.leases.pop(receipt_handle)
+                    new_lease = _Lease(extend_time + timeout_s, lease.max_deadline)
+                    self.leases[receipt_handle] = new_lease
+
+    def _run_heartbeat(self, interval_s: float) -> None:
+        while not self._heartbeat_stopped.wait(interval_s):
+            try:
+                self._extend_leases(interval_s)
+            except Exception:
+                self.logger.critical(
+                    "Unexpected error in the heartbeat thread", exc_info=True
+                )
+
+    def _start_heartbeat(self) -> None:
+        if not self._heartbeat_started:
+            self._heartbeat.start()
+            self._heartbeat_started = True
+
+    @property
+    def prefetch_total(self) -> int:
+        return len(self.leases)
+
     def __next__(self) -> _SQSMessage | None:
         """Return a single message from the prefetch buffer. If the buffer is empty,
         first try to fill it once, up to ``prefetch_limit``.
         """
+        self._start_heartbeat()
+
         if not self.prefetch_buffer:
             # Dramatiq's logic is to include in-progress messages in ``prefetch_limit``,
             # so we may still have an empty buffer but enough in-progress messages -
-            # in this case we stall for up ``wait_time_seconds`` to not waste CPU.
+            # in this case we stall for up to ``idle_timeout_ms`` to not waste CPU.
 
             free_capacity = self.prefetch_limit - self.prefetch_total
             if free_capacity <= 0:
@@ -393,8 +540,7 @@ class SQSConsumer(Consumer[_SQSMessage]):
                 time.sleep(backoff_ms / 1000)
                 return None
 
-            self.prefetch_buffer = deque(self._fetch_messages(free_capacity))
-            self.prefetch_total += len(self.prefetch_buffer)
+            self.prefetch_buffer = self._fetch_messages(free_capacity)
             self.prefetch_backoffs = 0
 
         try:
